@@ -4,23 +4,14 @@ import wlsdk as wl
 BG, RULE = 0x101618, 0x344349
 TEXT, MUTED = 0xF4F8F2, 0xA1B5BA
 GREEN, ORANGE, RED, BLUE = 0xC5F77C, 0xFFA45C, 0xFF998D, 0x8FC2FF
+COLORS = (MUTED, GREEN, BLUE, ORANGE, RED, TEXT)
+PROVIDER_COLORS = (0x6FE1BE, 0xF2A283)
 
-STATES = ("Idle", "Done", "Working", "Waiting", "Error")
-COLORS = (MUTED, GREEN, BLUE, ORANGE, RED)
-DETAILS = {"APPROVAL": "Approval", "QUESTION": "Question", "SIGN IN": "Sign in"}
-LINKS = {
-    "waiting": ("Connecting", MUTED, "Waiting for Input"),
-    "stale": ("No signal", ORANGE, "Open Input"),
-    "missing": ("Rex missing", ORANGE, "Install Rex"),
-    "offline": ("Rex offline", ORANGE, "Open Rex"),
-    "partial": ("Limited data", ORANGE, "No agents found"),
-    "live": ("", GREEN, "No agent activity"),
-}
-
-link = "waiting"
-last_poll, last_reply = -4, 0
-last_snapshot = None
+snapshot = None
+last_poll, last_reply, last_press = -4, 0, -1
+limits, held, stale = False, False, False
 rows = []
+bars = []
 
 
 def tint(obj, color):
@@ -28,24 +19,21 @@ def tint(obj, color):
     obj.set_style_bg_opa(255, 0)
 
 
-def box(x, y, width, height, color, radius=0):
-    obj = lv.obj(root)
+def box(x, y, w, h, color, parent=None):
+    obj = lv.obj(parent or root)
     obj.remove_style_all()
     obj.remove_flag(lv.obj.FLAG.SCROLLABLE)
-    obj.set_size(width, height)
+    obj.set_size(w, h)
     obj.set_pos(x, y)
-    obj.set_style_radius(radius, 0)
     tint(obj, color)
     return obj
 
 
-def label(y, height, width, font, color, text=""):
+def label(y, height, width, font):
     obj = lv.label(root)
     obj.set_style_text_font(font, 0)
-    obj.set_style_text_color(lv.color_hex(color), 0)
     obj.set_size(width, height)
     obj.set_pos(0, y)
-    obj.set_text(text)
     return obj
 
 
@@ -54,12 +42,8 @@ def put(obj, text, color):
     obj.set_style_text_color(lv.color_hex(color), 0)
 
 
-def count(value):
-    return str(value) if value < 100 else "99+"
-
-
 def start():
-    global root, working, attention, heading_dot, message, extra
+    global root, title, working, attention, dot, footer, width
     root = wl.ui.get_root()
     tint(root, BG)
     root.set_style_pad_all(0, 0)
@@ -68,83 +52,120 @@ def start():
     root.set_style_border_width(0, 0)
     root.remove_flag(lv.obj.FLAG.SCROLLABLE)
     wl.ui.set_disable_overlay(True)
-
     root.update_layout()
-    width = root.get_content_width()
+
+    w = root.get_content_width()
+    width = w
     small, medium, big = wl.ui.FONT.SMALL, wl.ui.FONT.MEDIUM, wl.ui.FONT.BIG
-    label(14, 47, width - 18, big, TEXT, "Rex")
-    heading_dot = box(width - 7, 26, 7, 7, MUTED, 4)
-    box(0, 63, width, 1, RULE)
-
-    working = label(75, 23, width, small, BLUE)
-    attention = label(100, 23, width, small, ORANGE)
-    message = label(131, 23, width, small, MUTED)
-
-    for index in range(3):
-        y = 133 + index * 49
-        name = label(y, 28, width, medium, TEXT)
-        state = label(y + 26, 22, width, small, MUTED)
-        rows.append((name, state))
-
-    extra = label(285, 23, width, small, MUTED)
+    title = label(14, 47, w - 18, big)
+    dot = box(w - 7, 26, 7, 7, MUTED)
+    dot.set_style_radius(4, 0)
+    box(0, 63, w, 1, RULE)
+    working = label(75, 23, w, small)
+    attention = label(100, 23, w, small)
+    for i in range(3):
+        y = 133 + i * 49
+        rows.append((label(y, 28, w, medium), label(y + 26, 22, w, small)))
+    footer = label(285, 23, w, small)
+    draw()
     wl.rpc.register("rex.activity.snapshot", on_snapshot)
-    render("waiting")
+    wl.ui.set_grab_input(True)
 
 
-def render(status, data=None):
-    global link
-    link = status
-    caption, color, placeholder = LINKS[status]
-    tint(heading_dot, color)
-    reports = data["rows"] if data else ()
-    if data:
-        active, needs_you = data["active"], data["attention"]
-        put(working, count(active) + " working", BLUE if active else MUTED)
-        suffix = " needs you" if needs_you == 1 else " need you"
-        put(attention, count(needs_you) + suffix, ORANGE if needs_you else MUTED)
-        put(message, "" if reports else placeholder, MUTED)
-    else:
-        put(working, caption, color)
-        put(attention, placeholder, MUTED)
-        put(message, "", MUTED)
+def end():
+    wl.ui.set_grab_input(False)
 
-    index = 0
-    for name, state in rows:
-        if index < len(reports):
-            agent, level, detail = reports[index]
-            put(name, agent, TEXT)
-            put(state, DETAILS.get(detail, STATES[level]), COLORS[level])
+
+def draw_limits():
+    if not bars:
+        for i in range(4):
+            y = (120, 153, 228, 277)[i]
+            track = box(0, y, width, 5, RULE)
+            bars.append((track, box(0, 0, 0, 5, PROVIDER_COLORS[i // 2], track)))
+    data = snapshot.get("usage") if snapshot else None
+    ready = data and isinstance(data[0], list)
+    values = data if ready else ((), ())
+    put(title, "Limits", TEXT)
+    put(working, "Codex", PROVIDER_COLORS[0])
+    put(rows[1][0], "Claude", PROVIDER_COLORS[1])
+    put(rows[0][1], "", MUTED)
+    put(rows[2][0], "", MUTED)
+    put(footer, "Btn 1: Activity", MUTED)
+    tint(dot, GREEN if values[0] and values[1] else ORANGE)
+    labels = (attention, rows[0][0], rows[1][1], rows[2][1])
+    for i in range(4):
+        provider = values[i // 2]
+        slot = i % 2
+        track, fill = bars[i]
+        if slot < len(provider):
+            window, used = provider[slot]
+            put(labels[i], window + "  " + str(used) + "% used", PROVIDER_COLORS[i // 2])
+            fill.set_size(width if used >= 100 else (used * width + 50) // 100, 5)
+            track.remove_flag(lv.obj.FLAG.HIDDEN)
         else:
-            put(name, "", TEXT)
-            put(state, "", MUTED)
-        index += 1
+            put(labels[i], "" if slot else ("Unavailable" if ready else "Loading..."), MUTED)
+            track.add_flag(lv.obj.FLAG.HIDDEN)
 
-    remaining = data["total"] - len(reports) if data else 0
-    if remaining > 0:
-        put(extra, "+" + count(remaining) + " more", MUTED)
-    else:
-        put(extra, caption if data else "", color)
+
+def draw():
+    if limits:
+        draw_limits()
+        return
+
+    put(title, "Rex", TEXT)
+    for track, fill in bars:
+        track.add_flag(lv.obj.FLAG.HIDDEN)
+    view = snapshot.get("view") if snapshot else None
+    if stale:
+        view = (3, (("No signal", 3),))
+    elif not view:
+        view = (0, (("Waiting for Input", 0),))
+
+    tint(dot, COLORS[view[0]])
+    labels = (working, attention, rows[0][0], rows[0][1], rows[1][0],
+              rows[1][1], rows[2][0], rows[2][1], footer)
+    text = view[1]
+    for i in range(9):
+        caption, ink = text[i] if i < len(text) else ("", 0)
+        put(labels[i], caption, COLORS[ink])
 
 
 def on_snapshot(ctx, data):
-    global last_reply, last_snapshot
+    global snapshot, last_reply, stale
     try:
-        status = data["link"]
-        if link != status or data != last_snapshot:
-            render(status, data if status in ("live", "partial") else None)
-            last_snapshot = data
+        data["link"]
         last_reply = wl.time.get_elapsed()
+        if data != snapshot or stale:
+            snapshot = data
+            stale = False
+            draw()
     except Exception:
         wl.rpc.send_error(ctx, -32602, "Invalid Rex snapshot")
         return
     wl.rpc.send_response(ctx, True)
 
 
+def on_event(kind, index, value):
+    global limits, held, last_press
+    if kind == wl.EVENT.BUTTON and index == 1:
+        if value == wl.EVENT.BUTTON_UP:
+            held = False
+        elif value == wl.EVENT.BUTTON_DOWN and not held:
+            held = True
+            now = wl.time.get_elapsed()
+            if now - last_press >= 0.6:
+                last_press = now
+                limits = not limits
+                draw()
+
+
 def update():
-    global last_poll
+    global last_poll, stale
     now = wl.time.get_elapsed()
     if now - last_poll >= 4:
         last_poll = now
         wl.rpc.send_notify("rex.activity.request", {})
-    if link != "stale" and now - last_reply >= 12:
-        render("stale")
+    if not stale and now - last_reply >= 12:
+        stale = True
+        if not limits:
+            draw()
