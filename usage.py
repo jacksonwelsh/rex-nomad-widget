@@ -10,9 +10,13 @@ import select
 import shutil
 import struct
 import subprocess
+import sys
+import tempfile
 import termios
 import time
 from pathlib import Path
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 HOME = Path.home()
 TERMINAL_CONTROL = re.compile(
@@ -22,6 +26,54 @@ CLAUDE_WINDOWS = (
     ("5h", r"Current(?:session|5[- ]?hour(?:window)?)"),
     ("7d", r"Currentweek\(allmodels\)"),
 )
+STATUS_WINDOWS = {"5h": "five_hour", "7d": "seven_day"}
+CACHE = Path(os.environ.get("NOMAD_CLAUDE_USAGE_CACHE", HOME / ".cache/nomad-plugin/claude.json"))
+FRESH_SECONDS = 300
+
+
+def read_claude_cache():
+    try:
+        cache = json.loads(CACHE.read_text())
+        return {
+            name: entry for name, entry in cache.items()
+            if name in STATUS_WINDOWS and isinstance(entry, dict)
+            and isinstance(entry.get("used"), (int, float))
+            and isinstance(entry.get("observed"), (int, float))
+            and (entry.get("reset") is None or isinstance(entry["reset"], (int, float)))
+        } if isinstance(cache, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_claude_cache(windows, observed):
+    if not windows:
+        return
+    CACHE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with CACHE.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cache = read_claude_cache()
+        for name, (used, reset) in windows.items():
+            if observed >= cache.get(name, {}).get("observed", 0):
+                cache[name] = {"used": used, "reset": reset, "observed": observed}
+        with tempfile.NamedTemporaryFile(mode="w", dir=CACHE.parent, delete=False) as temp:
+            try:
+                json.dump(cache, temp)
+                temp.flush()
+                os.replace(temp.name, CACHE)
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
+
+
+def record_status_line(data):
+    limits = data.get("rate_limits") or {}
+    windows = {}
+    for name, key in STATUS_WINDOWS.items():
+        window = limits.get(key) or {}
+        used = window.get("used_percentage")
+        reset = window.get("resets_at")
+        if isinstance(used, (int, float)) and 0 <= used <= 100:
+            windows[name] = (used, reset if isinstance(reset, (int, float)) else None)
+    save_claude_cache(windows, time.time())
 
 
 def cli(name):
@@ -110,10 +162,34 @@ def codex_usage():
     windows = [window for window in (limits.get("primary"), limits.get("secondary")) if window]
     windows.sort(key=lambda window: window.get("windowDurationMins") or 0)
     return [
-        [window_name(window["windowDurationMins"]), round(window["usedPercent"])]
+        [window_name(window["windowDurationMins"]), round(window["usedPercent"]), window.get("resetsAt")]
         for window in windows
         if window.get("windowDurationMins") and window.get("usedPercent") is not None
     ]
+
+
+def claude_reset(text, zone):
+    if not text:
+        return None
+    try:
+        tz = ZoneInfo(zone) if zone else None
+        now = datetime.now(tz)
+        match = re.fullmatch(r"(?:(\w{3})(\d{1,2})at)?(\d{1,2})(?::(\d{2}))?(am|pm)", text, re.I)
+        if not match:
+            return None
+        month, day, hour, minute, meridiem = match.groups()
+        clock = now.replace(hour=int(hour) % 12 + 12 * (meridiem.lower() == "pm"),
+                            minute=int(minute or 0), second=0, microsecond=0)
+        if month:
+            date = datetime.strptime(f"{month} {day} {now.year}", "%b %d %Y")
+            clock = clock.replace(month=date.month, day=date.day)
+            if clock < now:
+                clock = clock.replace(year=now.year + 1)
+        elif clock < now:
+            clock += timedelta(days=1)
+        return clock.timestamp()
+    except (ValueError, ZoneInfoNotFoundError):
+        return None
 
 
 def claude_windows(raw):
@@ -122,13 +198,19 @@ def claude_windows(raw):
     screen = re.sub(r"[^\S\r\n]+", "", screen)
     windows = []
     for name, heading in CLAUDE_WINDOWS:
-        matches = re.findall(rf"{heading}[\r\n]+(\d+(?:\.\d+)?)%used", screen, re.I)
+        # Nonzero usage can leave Unicode block glyphs in front of the number.
+        matches = re.findall(
+            rf"{heading}[\r\n]+[\u2580-\u259f]*(\d+(?:\.\d+)?)%used"
+            r"(?:[\r\n]+Resets([^\r\n(]+)(?:\(([^)]+)\))?)?",
+            screen, re.I,
+        )
         if matches:
-            windows.append([name, round(float(matches[-1]))])
+            used, reset, zone = matches[-1]
+            windows.append([name, round(float(used)), claude_reset(reset, zone)])
     return windows
 
 
-def claude_usage():
+def claude_usage_panel():
     # Start an isolated TTY using Claude's existing login. Only the built-in
     # /usage panel is opened. Never submit text through the model prompt.
     executable = cli("claude")
@@ -177,7 +259,7 @@ def claude_usage():
         if not usage_menu(read(1.5, usage_menu)):
             return []
         os.write(master, b"\r")
-        screen = read(3.75, lambda raw: len(claude_windows(raw)) == len(CLAUDE_WINDOWS))
+        screen = read(3.75, lambda raw: sum(reset is not None for _, _, reset in claude_windows(raw)) == len(CLAUDE_WINDOWS))
         return claude_windows(screen)
     finally:
         os.close(master)
@@ -185,6 +267,37 @@ def claude_usage():
             os.close(slave)
         if process is not None:
             stop(process)
+
+
+def claude_usage():
+    now = time.time()
+    cache = read_claude_cache()
+    fresh = cache and all(
+        now - entry["observed"] < FRESH_SECONDS
+        and (entry.get("reset") is None or entry["reset"] > now)
+        for entry in cache.values()
+    )
+    if not fresh:
+        try:
+            windows = claude_usage_panel()
+            save_claude_cache({name: (used, reset) for name, used, reset in windows}, now)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            pass
+        cache = read_claude_cache()
+    windows = [[name, round(cache[name]["used"]), cache[name].get("reset")]
+               for name in STATUS_WINDOWS if name in cache]
+    oldest = min((entry["observed"] for entry in cache.values()), default=None)
+    return windows, oldest
+
+
+def reset_text(timestamp):
+    if not timestamp:
+        return "Reset time unavailable"
+    date = datetime.fromtimestamp(timestamp)
+    clock = date.strftime("%I:%M%p").lstrip("0").lower()
+    if date.date() == datetime.now().date():
+        return f"Resets {clock}"
+    return f"Resets {date:%b} {date.day}, {clock}"
 
 
 def usage():
@@ -198,8 +311,19 @@ def usage():
             except (OSError, ValueError, TypeError, subprocess.SubprocessError):
                 windows = []
             result.append(windows)
-        return result
+    codex, claude = result
+    windows, oldest = claude if claude else ([], None)
+    providers = (codex, windows)
+    return {
+        "usage": [[[name, used] for name, used, reset in provider] for provider in providers],
+        "resets": [[reset_text(reset) for name, used, reset in provider] for provider in providers],
+        "claude_observed": oldest,
+    }
 
 
 if __name__ == "__main__":
-    print(json.dumps(usage(), separators=(",", ":")))
+    if "--claude-status-line" in sys.argv:
+        record_status_line(json.load(sys.stdin))
+    else:
+        result = usage()
+        print(json.dumps(result if "--snapshot" in sys.argv else result["usage"], separators=(",", ":")))

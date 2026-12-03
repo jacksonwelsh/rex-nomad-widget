@@ -1,38 +1,39 @@
+import gc
 import lvgl as lv
 import wlsdk as wl
 
+gc.collect()
+
 BG, RULE = 0x101618, 0x344349
-TEXT, MUTED = 0xF4F8F2, 0xA1B5BA
-GREEN, ORANGE, RED, BLUE = 0xC5F77C, 0xFFA45C, 0xFF998D, 0x8FC2FF
-COLORS = (MUTED, GREEN, BLUE, ORANGE, RED, TEXT)
-PROVIDER_COLORS = (0x6FE1BE, 0xF2A283)
+MUTED, GREEN, BLUE, ORANGE, RED, TEXT = (
+    0xA1B5BA, 0xC5F77C, 0x8FC2FF, 0xFFA45C, 0xFF998D, 0xF4F8F2,
+)
+COLORS = (MUTED, GREEN, BLUE, ORANGE, RED)
+PROVIDERS = (0x6FE1BE, 0xF2A283)
 
-snapshot = None
-last_poll, last_reply, last_press = -4, 0, -1
-limits, held, stale = False, False, False
-rows = []
-bars = []
-
-
-def tint(obj, color):
-    obj.set_style_bg_color(lv.color_hex(color), 0)
-    obj.set_style_bg_opa(255, 0)
+snapshot = {
+    "activity": (("Waiting for Input", 0), ("", 0), ()),
+    "scroll": (0, 0),
+}
+next_poll = last_reply = offset = 0
+limits = held = stale = False
+labels, bars = [], []
 
 
-def box(x, y, w, h, color, parent=None):
-    obj = lv.obj(parent or root)
+def bar(parent, y, w, color):
+    obj = lv.obj(parent)
     obj.remove_style_all()
     obj.remove_flag(lv.obj.FLAG.SCROLLABLE)
-    obj.set_size(w, h)
-    obj.set_pos(x, y)
-    tint(obj, color)
+    obj.set_size(w, 4)
+    obj.set_pos(0, y)
+    obj.set_style_bg_color(lv.color_hex(color), 0)
+    obj.set_style_bg_opa(255, 0)
     return obj
 
 
-def label(y, height, width, font):
+def label(y, font):
     obj = lv.label(root)
     obj.set_style_text_font(font, 0)
-    obj.set_size(width, height)
     obj.set_pos(0, y)
     return obj
 
@@ -43,9 +44,10 @@ def put(obj, text, color):
 
 
 def start():
-    global root, title, working, attention, dot, footer, width
+    global root, width, title
     root = wl.ui.get_root()
-    tint(root, BG)
+    root.set_style_bg_color(lv.color_hex(BG), 0)
+    root.set_style_bg_opa(255, 0)
     root.set_style_pad_all(0, 0)
     root.set_style_pad_left(12, 0)
     root.set_style_pad_right(12, 0)
@@ -53,20 +55,13 @@ def start():
     root.remove_flag(lv.obj.FLAG.SCROLLABLE)
     wl.ui.set_disable_overlay(True)
     root.update_layout()
+    width = root.get_content_width()
 
-    w = root.get_content_width()
-    width = w
-    small, medium, big = wl.ui.FONT.SMALL, wl.ui.FONT.MEDIUM, wl.ui.FONT.BIG
-    title = label(14, 47, w - 18, big)
-    dot = box(w - 7, 26, 7, 7, MUTED)
-    dot.set_style_radius(4, 0)
-    box(0, 63, w, 1, RULE)
-    working = label(75, 23, w, small)
-    attention = label(100, 23, w, small)
-    for i in range(3):
-        y = 133 + i * 49
-        rows.append((label(y, 28, w, medium), label(y + 26, 22, w, small)))
-    footer = label(285, 23, w, small)
+    small, medium = wl.ui.FONT.SMALL, wl.ui.FONT.MEDIUM
+    title = label(14, wl.ui.FONT.BIG)
+    for i in range(9):
+        y = (72, 100, 139, 159, 182, 208, 231, 257, 299)[i]
+        labels.append(label(y, medium if i in (2, 4, 6) else small))
     draw()
     wl.rpc.register("rex.activity.snapshot", on_snapshot)
     wl.ui.set_grab_input(True)
@@ -79,92 +74,117 @@ def end():
 def draw_limits():
     if not bars:
         for i in range(4):
-            y = (120, 153, 228, 277)[i]
-            track = box(0, y, width, 5, RULE)
-            bars.append((track, box(0, 0, 0, 5, PROVIDER_COLORS[i // 2], track)))
-    data = snapshot.get("usage") if snapshot else None
-    ready = data and isinstance(data[0], list)
-    values = data if ready else ((), ())
+            y = (117, 156, 225, 274)[i]
+            track = bar(root, y, width, RULE)
+            fill = bar(track, 0, 0, PROVIDERS[i // 2])
+            bars.append((track, fill, label(y + 6, wl.ui.FONT.SMALL)))
+
     put(title, "Limits", TEXT)
-    put(working, "Codex", PROVIDER_COLORS[0])
-    put(rows[1][0], "Claude", PROVIDER_COLORS[1])
-    put(rows[0][1], "", MUTED)
-    put(rows[2][0], "", MUTED)
-    put(footer, "Btn 1: Activity", MUTED)
-    tint(dot, GREEN if values[0] and values[1] else ORANGE)
-    labels = (attention, rows[0][0], rows[1][1], rows[2][1])
+    put(labels[0], "Codex", PROVIDERS[0])
+    put(labels[4], "Claude", PROVIDERS[1])
+    values = snapshot.get("limits")
+    ages = snapshot.get("usage_age", ("", ""))
+    put(labels[3], ages[0], MUTED)
+    put(labels[6], ages[1], MUTED)
+    labels[8].set_text("")
     for i in range(4):
-        provider = values[i // 2]
-        slot = i % 2
-        track, fill = bars[i]
-        if slot < len(provider):
-            window, used = provider[slot]
-            put(labels[i], window + "  " + str(used) + "% used", PROVIDER_COLORS[i // 2])
-            fill.set_size(width if used >= 100 else (used * width + 50) // 100, 5)
+        track, fill, reset = bars[i]
+        caption = labels[(1, 2, 5, 7)[i]]
+        if values and values[i]:
+            text, used, reset_time = values[i]
+            put(caption, text, PROVIDERS[i // 2])
+            fill.set_size(width if used >= 100 else (used * width + 50) // 100, 4)
             track.remove_flag(lv.obj.FLAG.HIDDEN)
+            put(reset, reset_time, MUTED)
         else:
-            put(labels[i], "" if slot else ("Unavailable" if ready else "Loading..."), MUTED)
+            put(caption, "" if i % 2 else ("Unavailable" if values else "Loading..."), MUTED)
             track.add_flag(lv.obj.FLAG.HIDDEN)
+            reset.set_text("")
 
 
 def draw():
     if limits:
         draw_limits()
         return
-
     put(title, "Rex", TEXT)
-    for track, fill in bars:
+    for track, fill, reset in bars:
         track.add_flag(lv.obj.FLAG.HIDDEN)
-    view = snapshot.get("view") if snapshot else None
-    if stale:
-        view = (3, (("No signal", 3),))
-    elif not view:
-        view = (0, (("Waiting for Input", 0),))
-
-    tint(dot, COLORS[view[0]])
-    labels = (working, attention, rows[0][0], rows[0][1], rows[1][0],
-              rows[1][1], rows[2][0], rows[2][1], footer)
-    text = view[1]
-    for i in range(9):
-        caption, ink = text[i] if i < len(text) else ("", 0)
-        put(labels[i], caption, COLORS[ink])
+        reset.set_text("")
+    summary, attention, agents = snapshot["activity"]
+    put(labels[0], summary[0], COLORS[summary[1]])
+    put(labels[1], attention[0], COLORS[attention[1]])
+    start, total = snapshot["scroll"]
+    last = len(agents) - 3
+    row = offset - start
+    row = 0 if row < 0 or last < 0 else last if row > last else row
+    for i in range(3):
+        name, status, ink = agents[row + i] if row + i < len(agents) else ("", "", 0)
+        put(labels[2 + 2 * i], name, TEXT)
+        put(labels[3 + 2 * i], status, COLORS[ink])
+    note = "Reconnecting..." if stale else ""
+    if total > 3 and not stale:
+        note = "{}-{} of {}".format(start + row + 1, start + row + 3, total)
+    elif snapshot.get("link") == "partial" and not stale:
+        note = "Limited data"
+    put(labels[8], note, MUTED)
 
 
 def on_snapshot(ctx, data):
-    global snapshot, last_reply, stale
+    global snapshot, last_reply, stale, offset, next_poll
     try:
-        data["link"]
-        last_reply = wl.time.get_elapsed()
+        total = data["scroll"][1]
+        if offset > total - 3:
+            offset = total - 3 if total > 3 else 0
         if data != snapshot or stale:
             snapshot = data
             stale = False
             draw()
+        last_reply = wl.time.get_elapsed()
+        next_poll = last_reply + 4
     except Exception:
+        stale = True
         wl.rpc.send_error(ctx, -32602, "Invalid Rex snapshot")
         return
     wl.rpc.send_response(ctx, True)
 
 
 def on_event(kind, index, value):
-    global limits, held, last_press
-    if kind == wl.EVENT.BUTTON and index == 1:
-        if value == wl.EVENT.BUTTON_UP:
-            held = False
-        elif value == wl.EVENT.BUTTON_DOWN and not held:
-            held = True
-            now = wl.time.get_elapsed()
-            if now - last_press >= 0.6:
-                last_press = now
-                limits = not limits
+    global limits, held, offset, stale
+    if kind == wl.EVENT.ENCODER and index == 0 and not limits:
+        last = snapshot["scroll"][1] - 3
+        last = last if last > 0 else 0
+        target = offset + value
+        target = 0 if target < 0 else last if target > last else target
+        if target != offset:
+            offset = target
+            try:
                 draw()
+            except MemoryError:
+                stale = True
+    if kind != wl.EVENT.BUTTON or index != 1:
+        return
+    if value == wl.EVENT.BUTTON_UP:
+        held = False
+    elif value == wl.EVENT.BUTTON_DOWN and not held:
+        held = True
+        limits = not limits
+        font = wl.ui.FONT
+        first, other = (font.MEDIUM, font.SMALL) if limits else (font.SMALL, font.MEDIUM)
+        labels[0].set_style_text_font(first, 0)
+        for i in (2, 6):
+            labels[i].set_style_text_font(other, 0)
+        x = 76 if limits else 0
+        labels[3].set_pos(x, 77 if limits else 159)
+        labels[6].set_pos(x, 187 if limits else 231)
+        draw()
 
 
 def update():
-    global last_poll, stale
+    global next_poll, stale
     now = wl.time.get_elapsed()
-    if now - last_poll >= 4:
-        last_poll = now
-        wl.rpc.send_notify("rex.activity.request", {})
+    if now >= next_poll:
+        next_poll = now + 11
+        wl.rpc.send_notify("rex.activity.request", {"offset": offset})
     if not stale and now - last_reply >= 12:
         stale = True
         if not limits:
